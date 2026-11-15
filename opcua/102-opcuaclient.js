@@ -2863,7 +2863,7 @@ module.exports = function (RED) {
       // Without this, a redeploy starts a new connection while the old one is
       // still being torn down, causing the PLC to accumulate stale connections.
       if (node.client) {
-        if(!node.disconnecting) return done();
+        if (node.disconnecting) return done(); // a disconnect is already in progress
         node.disconnecting = true;
         node.client.removeListener("connection_reestablished", reestablish);
         node.client.removeListener("backoff", backoff);

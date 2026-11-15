@@ -22,6 +22,8 @@ async function createClientNode({ connectionError } = {}) {
       this.clientCertificateManager = certificateManager;
     }
 
+    async disconnect() { this.connected = false; }
+
     async connect() {
       if (connectionError) throw connectionError;
       this.connected = true;
