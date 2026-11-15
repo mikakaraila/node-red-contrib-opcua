@@ -2606,7 +2606,6 @@ module.exports = function (RED) {
       node.items = [];
 
       if (node.session) {
-        const client = opcua.OPCUAClient.create(connectionOption);
         set_node_status_to("active browsing");
 
         const nodeId = msg.topic;
