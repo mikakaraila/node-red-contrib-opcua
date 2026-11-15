@@ -2211,7 +2211,7 @@ module.exports = function (RED) {
       if (!subscription) {
         // first build and start subscription and subscribe on its started event by callback
         let timeMilliseconds = opcuaBasics.calc_milliseconds_by_time_and_unit(node.time, node.timeUnit);
-        pendingSubscribeMsgs = []; // don't replay a stale subscribe queue with the monitor callback
+        pendingSubscribeMsgs = [msg]; // replaces a stale subscribe queue; the msg that starts the subscription must still be handled
         subscription = make_subscription(monitor_monitoredItem, msg, opcuaBasics.getSubscriptionParameters(timeMilliseconds));
       } else if (subscription.subscriptionId != "terminated") {
         // otherwise check if its terminated start to renew the subscription
@@ -2751,7 +2751,7 @@ module.exports = function (RED) {
       if (!subscription) {
         // first build and start subscription and subscribe on its started event by callback
         let timeMilliseconds = opcuaBasics.calc_milliseconds_by_time_and_unit(node.time, node.timeUnit);
-        pendingSubscribeMsgs = []; // don't replay a stale subscribe queue with the event callback
+        pendingSubscribeMsgs = [msg]; // replaces a stale subscribe queue; the msg that starts the subscription must still be handled
         subscription = make_subscription(subscribe_monitoredEvent, msg, opcuaBasics.getEventSubscriptionParameters(timeMilliseconds));
       } else if (subscription.subscriptionId != "terminated") {
         // otherwise check if its terminated start to renew the subscription
