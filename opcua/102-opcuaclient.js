@@ -212,7 +212,7 @@ module.exports = function (RED) {
         // actually closed, repair never starting), which is what this
         // watchdog exists to override. A Read on a dead channel simply fails.
         try {
-          await node.session.read({ nodeIdId: "ns=0;i=2256" }); // Server_ServerStatus_State
+          await node.session.read({ nodeId: "ns=0;i=2256", attributeId: AttributeIds.Value }); // Server_ServerStatus_State
           livenessFails = 0;
         } catch (err) {
           livenessFails++;
