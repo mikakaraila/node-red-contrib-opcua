@@ -1288,11 +1288,11 @@ module.exports = function (RED) {
     }
 
     async function register_action_input(msg) {
-      verbose_log("register nodes : " + msg.payload.toString());
+      verbose_log("register nodes : " + String(msg.payload));
       // First test, let´s see if this needs some refactoring. Same way perhaps as with readMultiple
       // msg.topic not used, but cannot be empty
       // msg.payload == array of nodeIds to register
-      if (msg.payload.length > 0) {
+      if (msg.payload?.length > 0) {
         const registeredNodes = await node.session.registerNodes(msg.payload);
         verbose_log("RegisteredNodes: " + registeredNodes.toString());
       }
@@ -1302,12 +1302,12 @@ module.exports = function (RED) {
     }
 
     async function unregister_action_input(msg) {
-      verbose_log("unregister nodes : " + msg.payload.toString());
+      verbose_log("unregister nodes : " + String(msg.payload));
       // First test, let´s see if this needs some refactoring. Same way perhaps as with readMultiple
       // msg.topic not used, but cannot be empty
       // msg.payload == array of nodeIds to register
-      if (msg.payload.length > 0) {
-        const unregisteredNodes = await node.session.registerNodes(msg.payload);
+      if (msg.payload?.length > 0) {
+        const unregisteredNodes = await node.session.unregisterNodes(msg.payload);
         verbose_log("UnregisteredNodes: " + unregisteredNodes.toString());
       }
       else {
