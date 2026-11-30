@@ -188,6 +188,7 @@ module.exports = function (RED) {
     connectionOption.keepSessionAlive = false; // true;
 
     connectionOption.clientCertificateManager = createClientCertificateManager();
+    connectionOption.dataTypeExtractStrategy = opcua.DataTypeExtractStrategy.Both;
 
     if (opcuaEndpoint.login) {
       userIdentity.userName = opcuaEndpoint.credentials.user;

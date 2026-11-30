@@ -64,6 +64,7 @@ module.exports = function (RED) {
         }
      
         connectionOption.clientCertificateManager = createClientCertificateManager();
+        connectionOption.dataTypeExtractStrategy = opcua.DataTypeExtractStrategy.Both;
 
         node.status({
             fill: "gray",

@@ -392,6 +392,7 @@ module.exports = function (RED) {
           endpointMustExist: connectionOption.endpointMustExist,
           connectionStrategy: connectionOption.connectionStrategy,
           clientCertificateManager: connectionOption.clientCertificateManager,
+          dataTypeExtractStrategy: opcua.DataTypeExtractStrategy.Both,
           clientName: node.name, // Fix for #664 sessionName
           keepSessionAlive: node.keepsessionalive,
           requestedSessionTimeout: 60000 * 5, // 5min, default 1min
