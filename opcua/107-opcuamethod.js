@@ -31,7 +31,7 @@ module.exports = function (RED) {
   // const dataTypeFactory = require("node-opcua-factory");
   // const ScanData = getOrCreateConstructor("ScanData", dataTypeFactory);
   var opcuaBasics = require('./opcua-basics');
-  const { createClientCertificateManager } = require("./utils");
+  const { createClientCertificateManager, initializeClientCertificateManager } = require("./utils");
   function OPCUAMethodNode(n) {
     RED.nodes.createNode(this, n)
     this.objectId = n.objectId;
@@ -188,6 +188,7 @@ module.exports = function (RED) {
     connectionOption.keepSessionAlive = false; // true;
 
     connectionOption.clientCertificateManager = createClientCertificateManager();
+    connectionOption.dataTypeExtractStrategy = opcua.DataTypeExtractStrategy.Both;
 
     if (opcuaEndpoint.login) {
       userIdentity.userName = opcuaEndpoint.credentials.user;
@@ -316,6 +317,7 @@ module.exports = function (RED) {
 
     async function connect_opcua_client(url) {
         set_node_status_to("connecting")
+        await initializeClientCertificateManager();
         await node.client.connect(url);
     }
 
