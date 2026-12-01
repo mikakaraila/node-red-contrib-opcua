@@ -2327,6 +2327,12 @@ module.exports = function (RED) {
         } catch (err) {
           node_error("Check topic format for nodeId:" + msg.topic)
           node_error('subscription.monitorItem:' + err);
+          // No monitored item to attach handlers to (e.g. the session is being
+          // repaired after a server outage). Calling .on() on undefined here
+          // throws inside the subscription's "started" handler and takes the
+          // whole Node-RED process down. The item is not stored, so the next
+          // subscribe msg for this topic tries again.
+          return;
         }
 
         monitoredItem.on("initialized", function () {
@@ -2637,6 +2643,9 @@ module.exports = function (RED) {
           node_error('subscription.monitorEvent:' + err);
           // No actual error session exists, this case cause connections to server
           // reset_opcua_client(connect_opcua_client);
+          // Same as in subscribe_monitoredItem: without a monitored item the
+          // lines below would throw and crash Node-RED.
+          return;
         }
         monitoredItems.set(msg.topic, monitoredItem.monitoredItemId);
         monitoredItem.on("initialized", async function () {
