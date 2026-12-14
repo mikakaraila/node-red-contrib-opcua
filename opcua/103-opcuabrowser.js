@@ -125,9 +125,12 @@ module.exports = function (RED) {
                 // step 3 : browse
                 node.debug("nodeIdBrowse:" + nodeIdToBrowse);
                 try {
-                    const browseResult = await session.browse(nodeIdToBrowse);
-            
-                    
+                    let browseResult = await session.browse(nodeIdToBrowse);
+                    while (browseResult.continuationPoint && browseResult.continuationPoint.length) {
+                        browseResult = await session.browseNext(browseResult.continuationPoint, false);
+                        browseResult.references.push(...(browseResult.references || []));
+                    }
+
                     // step 4 : Read Value and Datatypes
                     for(const reference of browseResult.references)
                     {
