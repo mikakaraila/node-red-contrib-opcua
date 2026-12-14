@@ -2575,7 +2575,12 @@ module.exports = function (RED) {
         node.debug("nodeId: " + nodeId);
 		
 		try {
-			const browseResult = await node.session.browse(nodeId);
+			let browseResult = await node.session.browse(nodeId);
+
+            while (browseResult.continuationPoint && browseResult.continuationPoint.length) {
+              browseResult = await node.session.browseNext(browseResult.continuationPoint, false);
+              browseResult.references.push(...(browseResult.references || []));
+            }
 
 			for(const reference of browseResult.references)
 			{
