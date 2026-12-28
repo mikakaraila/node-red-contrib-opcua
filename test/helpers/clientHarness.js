@@ -88,12 +88,28 @@ function createClientNode() {
     }
   }
   class DataValue { constructor(options) { Object.assign(this, options); } }
+  // like node-opcua: a field of an ExtensionObject that does not fit its datatype fails while the request is encoded
+  class BinaryStream { constructor(size) { this.size = size; } }
+  class WriteRequest {
+    constructor(options) { Object.assign(this, options); }
+    binaryStoreSize() { return 100; }
+    encode() {
+      for (const n of this.nodesToWrite) {
+        const v = n.value && n.value.value && n.value.value.value;
+        if (v && v.byteField !== undefined && !(Number.isInteger(v.byteField) && v.byteField >= 0 && v.byteField <= 255)) {
+          throw new RangeError('The value of "value" is out of range. It must be >= 0 and <= 255. Received ' + v.byteField);
+        }
+      }
+    }
+  }
 
   const opcua = {
     AttributeIds: { Value: 13 },
     DataType,
     DataValue,
     Variant,
+    WriteRequest,
+    BinaryStream,
     MessageSecurityMode: { None: 1 },
     SecurityPolicy: { None: "None" },
     TimestampsToReturn: { Both: 3, Neither: 0 },

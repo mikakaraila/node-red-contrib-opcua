@@ -43,3 +43,31 @@ test("write of a valid value is written unchanged", async () => {
     await h.dispose();
   }
 });
+
+test("write of a structure with a field that cannot be encoded is reported at once and not sent", async () => {
+  const h = createClientNode();
+  try {
+    await h.connect();
+    h.send({ action: "write", topic: "ns=4;s=x;datatype=ExtensionObject", payload: { byteField: 300 } });
+    await settle();
+    assert.equal(h.unhandled.length, 0);
+    assert.equal(h.log.write.length, 0, "a value that cannot be encoded must not be sent");
+    assert.ok(h.errors.some((e) => /cannot be encoded.*out of range/.test(e)), "got: " + JSON.stringify(h.errors));
+    assert.ok(h.errors.some((e) => e.includes('value {"byteField":300} cannot be encoded')), "the value must be readable, got: " + JSON.stringify(h.errors));
+  } finally {
+    await h.dispose();
+  }
+});
+
+test("write of a structure with fields that can be encoded is written", async () => {
+  const h = createClientNode();
+  try {
+    await h.connect();
+    h.send({ action: "write", topic: "ns=4;s=x;datatype=ExtensionObject", payload: { byteField: 200 } });
+    await settle();
+    assert.equal(h.log.write.length, 1, "errors: " + JSON.stringify(h.errors));
+    assert.equal(h.errors.length, 0);
+  } finally {
+    await h.dispose();
+  }
+});
