@@ -106,7 +106,6 @@ module.exports = function (RED) {
                     let msg = {};
                     msg.error = {};
                     msg.error.message = "Certificate error: " + error1.message;
-                    msg.error.source = this;
                     node.error("Certificate error", msg);
                 }
                 node.debug(chalk.yellow("Trusted folder:      ") + chalk.cyan(client?.clientCertificateManager?.trustedFolder));
@@ -126,9 +125,12 @@ module.exports = function (RED) {
                 // step 3 : browse
                 node.debug("nodeIdBrowse:" + nodeIdToBrowse);
                 try {
-                    const browseResult = await session.browse(nodeIdToBrowse);
-            
-                    
+                    let browseResult = await session.browse(nodeIdToBrowse);
+                    while (browseResult.continuationPoint && browseResult.continuationPoint.length) {
+                        browseResult = await session.browseNext(browseResult.continuationPoint, false);
+                        browseResult.references.push(...(browseResult.references || []));
+                    }
+
                     // step 4 : Read Value and Datatypes
                     for(const reference of browseResult.references)
                     {

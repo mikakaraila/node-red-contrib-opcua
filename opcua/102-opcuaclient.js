@@ -374,7 +374,6 @@ module.exports = function (RED) {
       let msg = {};
       msg.error = {};
       msg.error.message = "reconnect";
-      msg.error.source = this;
       // node.error("reconnect", msg);
       verbose_log(chalk.red("reconnect")) //  + chalk.cyan(stringify(msg))); // msg is TOO big to show
       set_node_status2_to("reconnect", "attempt #" + attempt + " retry in " + delay / 1000.0 + " sec");
@@ -412,7 +411,7 @@ module.exports = function (RED) {
           node.items = items;
           set_node_status_to("no client");
           if (callback) {
-            callback();
+            run_callback_safely(callback);
           }
           return;
         }
@@ -440,7 +439,24 @@ module.exports = function (RED) {
       node.items = items;
       set_node_status_to("create client");
       if (callback) {
-        callback();
+        run_callback_safely(callback);
+      }
+    }
+
+    // Prevent rejections from async callbacks (e.g. connect_opcua_client) from crashing Node-RED
+    function run_callback_safely(callback) {
+      try {
+        const result = callback();
+        if (result && typeof result.catch === "function") {
+          result.catch(function (err) {
+            connectingInFlight = false;
+            node_error("Connection failed: " + (err && err.message ? err.message : err));
+            set_node_status_to("invalid endpoint");
+          });
+        }
+      }
+      catch (err) {
+        node_error("Connection failed: " + (err && err.message ? err.message : err));
       }
     }
 
@@ -611,7 +627,6 @@ module.exports = function (RED) {
         let msg = {};
         msg.error = {};
         msg.error.message = "Certificate error: " + error1.message;
-        msg.error.source = this;
         node.error("Certificate error", msg);
       }
       node.debug(chalk.yellow("Trusted folder:      ") + chalk.cyan(node.client?.clientCertificateManager?.trustedFolder));
@@ -645,7 +660,6 @@ module.exports = function (RED) {
           let msg = {};
           msg.error = {};
           msg.error.message = "Invalid endpoint: " + err;
-          msg.error.source = this;
           node.error("Invalid endpoint", msg);
           return;
       }
@@ -1131,7 +1145,6 @@ module.exports = function (RED) {
           let msg = {};
           msg.error = {};
           msg.error.message = "Invalid NodeId: " + err;
-          msg.error.source = this;
           node.error("Invalid argument: ", tmp);
           return opcua.StatusCodes.BadNodeIdUnknown;
         }
@@ -1864,14 +1877,30 @@ module.exports = function (RED) {
         // TODO write to node-red server still work to do
       }
 
+      // A value that does not match the datatype (e.g. a number for a String) makes the Variant
+      // constructor throw an assertion without a message. Report it clearly instead. The Variant
+      // is built where it is used, so range checks that adjust the value first keep working.
+      function build_variant() {
+        try {
+          return new opcua.Variant(opcuaDataValue);
+        } catch (err) {
+          const reason = "value " + stringify(msg.payload) + " does not match datatype " + msg.datatype;
+          node.error("Cannot write to " + msg.topic + ": " + reason, msg);
+          set_node_error_status_to("error", reason);
+          return null;
+        }
+      }
+
       let nodeToWrite;
       if (node.session && !node.session.isReconnecting && node.session.isChannelValid()) {
         if (range) {
+          const rangeVariant = build_variant();
+          if (!rangeVariant) return;
           nodeToWrite = {
             nodeId: nodeid.toString(),
             attributeId: opcua.AttributeIds.Value,
             indexRange: range,
-            value: new opcua.DataValue({ value: new opcua.Variant(opcuaDataValue) })
+            value: new opcua.DataValue({ value: rangeVariant })
           };
         }
         else {
@@ -1980,11 +2009,13 @@ module.exports = function (RED) {
             }
           }
 
+          const valueVariant = build_variant();
+          if (!valueVariant) return;
           nodeToWrite = {
             nodeId: nodeid.toString(),
             attributeId: opcua.AttributeIds.Value,
             value: new opcua.DataValue({
-              value: new opcua.Variant(opcuaDataValue),
+              value: valueVariant,
               // sourceTimestamp: new Date(),            // NOTE: Some servers do NOT accept time writing
               // statusCode: opcua.StatusCodes.Good      // NOTE: Same with status writing, NOT accepted always
             })
@@ -1999,7 +2030,7 @@ module.exports = function (RED) {
           nodeToWrite.value.sourceTimestamp = new Date(msg.sourceTimestamp).getTime();
         }
         if (node.setstatusandtime && msg.statusCode) {
-          verbose_log("NEW statusCode: " + opcua.StatusCode.makeStatusCode(msg.statusCode));
+          //verbose_log("NEW statusCode: " + opcua.StatusCode.makeStatusCode(msg.statusCode));
           nodeToWrite.value.statusCode = msg.statusCode;
         }
         verbose_log("VALUE TO WRITE: " + JSON.stringify(nodeToWrite));
@@ -2328,6 +2359,12 @@ module.exports = function (RED) {
         } catch (err) {
           node_error("Check topic format for nodeId:" + msg.topic)
           node_error('subscription.monitorItem:' + err);
+          // No monitored item to attach handlers to (e.g. the session is being
+          // repaired after a server outage). Calling .on() on undefined here
+          // throws inside the subscription's "started" handler and takes the
+          // whole Node-RED process down. The item is not stored, so the next
+          // subscribe msg for this topic tries again.
+          return;
         }
 
         monitoredItem.on("initialized", function () {
@@ -2576,7 +2613,12 @@ module.exports = function (RED) {
         node.debug("nodeId: " + nodeId);
 		
 		try {
-			const browseResult = await node.session.browse(nodeId);
+			let browseResult = await node.session.browse(nodeId);
+
+            while (browseResult.continuationPoint && browseResult.continuationPoint.length) {
+              browseResult = await node.session.browseNext(browseResult.continuationPoint, false);
+              browseResult.references.push(...(browseResult.references || []));
+            }
 
 			for(const reference of browseResult.references)
 			{
@@ -2638,6 +2680,9 @@ module.exports = function (RED) {
           node_error('subscription.monitorEvent:' + err);
           // No actual error session exists, this case cause connections to server
           // reset_opcua_client(connect_opcua_client);
+          // Same as in subscribe_monitoredItem: without a monitored item the
+          // lines below would throw and crash Node-RED.
+          return;
         }
         monitoredItems.set(msg.topic, monitoredItem.monitoredItemId);
         monitoredItem.on("initialized", async function () {
