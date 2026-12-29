@@ -111,6 +111,7 @@ function createServerCertificateManager(autoAcceptUnknownCertificate = true) {
     return _g_ServerCertificateManager;
 }
 exports.createClientCertificateManager = createClientCertificateManager;
+exports.initializeClientCertificateManager = initializeClientCertificateManager;
 exports.createServerCertificateManager = createServerCertificateManager;
 exports.createUserCertificateManager = createUserCertificateManager;
 exports.PermissiveOPCUACertificateManager = PermissiveOPCUACertificateManager;
