@@ -87,6 +87,19 @@ function createClientCertificateManager() {
     return createCertificateManager();
 }
 
+let _g_CertificateManagerReady = null;
+
+// Initialize the shared client certificate manager once, whatever number of nodes ask for it.
+function initializeClientCertificateManager() {
+    if (!_g_CertificateManagerReady) {
+        _g_CertificateManagerReady = createClientCertificateManager().initialize().catch((err) => {
+            _g_CertificateManagerReady = null; // let the next caller try again
+            throw err;
+        });
+    }
+    return _g_CertificateManagerReady;
+}
+
 let _g_userCertificateManager = null;
 function createUserCertificateManager() {
     if (_g_userCertificateManager) return _g_userCertificateManager;
