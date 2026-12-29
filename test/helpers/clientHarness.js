@@ -33,6 +33,7 @@ function safeStringify(value) {
 function createClientNode() {
   const log = { read: [], write: [], register: [], unregister: [], browse: [], monitorItems: [], clientsCreated: 0, disconnects: 0 };
   const errors = [];
+  const errorMsgs = []; // the msg that was passed to node.error
   const statuses = [];
   const sent = [];
   const handlers = {};
@@ -108,7 +109,10 @@ function createClientNode() {
       return { toString: () => s, isEmpty: () => false };
     },
     makeBrowsePath: () => ({}),
-    resolveNodeId: (s) => s,
+    resolveNodeId: (s) => { // like node-opcua: a string that is no nodeId is refused
+      if (typeof s === "string" && !/^(ns=\d+;)?[isgb]=/.test(s)) throw new Error("String cannot be coerced to a nodeId : " + s);
+      return s;
+    },
     extractConditionFields: async () => [],
     constructEventFilter: () => ({}),
     ofType: () => ({}),
@@ -171,7 +175,7 @@ function createClientNode() {
         createNode(node) {
           Object.assign(node, {
             debug() {},
-            error(text) { errors.push(String(text)); },
+            error(text, msg) { errors.push(String(text)); errorMsgs.push(msg); },
             on(event, handler) { handlers[event] = handler; },
             send(msg) { sent.push(msg); },
             status(status) { statuses.push(status); },
@@ -197,7 +201,7 @@ function createClientNode() {
   const node = new ClientNode({ action: "read", endpoint: "endpoint", keepsessionalive: false, name: "client", time: 1, timeUnit: "s" });
 
   return {
-    node, log, errors, statuses, sent, handlers, unhandled, state, subscriptions, monitoredItems,
+    node, log, errors, errorMsgs, statuses, sent, handlers, unhandled, state, subscriptions, monitoredItems,
     send: (msg) => handlers.input(msg),
     async connect() { await settle(); assert.ok(node.session, "the node must have a session"); },
     async dispose() {
