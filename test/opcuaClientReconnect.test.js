@@ -45,6 +45,8 @@ async function createClientNode({ connectionError } = {}) {
     },
     SecurityPolicy: { None: "None" },
     TimestampsToReturn: {},
+
+    DataTypeExtractStrategy: { Both: 3 },
     UserTokenType: { Anonymous: 0, Certificate: 2, UserName: 1 }
   };
 
@@ -64,7 +66,7 @@ async function createClientNode({ connectionError } = {}) {
     "node-opcua-crypto": {},
     "node-opcua-file-transfer": {},
     "./opcua-basics": basics,
-    "./utils": { createClientCertificateManager: () => certificateManager }
+    "./utils": { createClientCertificateManager: () => certificateManager, initializeClientCertificateManager: async () => {} }
   };
 
   const originalLoad = Module._load;
