@@ -2029,7 +2029,7 @@ module.exports = function (RED) {
           nodeToWrite.value.sourceTimestamp = new Date(msg.sourceTimestamp).getTime();
         }
         if (node.setstatusandtime && msg.statusCode) {
-          verbose_log("NEW statusCode: " + opcua.StatusCode.makeStatusCode(msg.statusCode));
+          //verbose_log("NEW statusCode: " + opcua.StatusCode.makeStatusCode(msg.statusCode));
           nodeToWrite.value.statusCode = msg.statusCode;
         }
         verbose_log("VALUE TO WRITE: " + JSON.stringify(nodeToWrite));
