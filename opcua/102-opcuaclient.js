@@ -2372,7 +2372,14 @@ module.exports = function (RED) {
         });
 
         monitoredItem.on("changed", function (dataValue) {
-          let msgToSend = JSON.parse(JSON.stringify(msg)); // clone original msg if it contains other needed properties {};
+          let msgToSend;
+          try {
+            msgToSend = JSON.parse(JSON.stringify(msg)); // clone original msg if it contains other needed properties {};
+          } catch (e) {
+            // circular reference (e.g. msg.req/msg.res of http in): cloneMessage keeps req and res as they are,
+            // a plain deep clone would make res useless for an http response node
+            msgToSend = RED.util.cloneMessage(msg);
+          }
 
           set_node_status_to("active subscribed");
           // if (dataValue.statusCode != opcua.StatusCodes.Good) {

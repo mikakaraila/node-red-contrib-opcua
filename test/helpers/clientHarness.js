@@ -162,6 +162,7 @@ function createClientNode() {
     if (Object.hasOwn(stubs, request)) return stubs[request];
     return originalLoad.call(this, request, parent, isMain);
   };
+  const cloned = []; // msgs that were cloned with RED.util.cloneMessage
   let ClientNode;
   const modulePath = require.resolve("../../opcua/102-opcuaclient");
   delete require.cache[modulePath];
@@ -182,6 +183,17 @@ function createClientNode() {
         registerType(name, constructor) { if (name === "OpcUa-Client") ClientNode = constructor; },
       },
       settings: { verbose: false },
+      util: { // like RED.util.cloneMessage: req and res are kept as they are, the rest is cloned
+        cloneMessage(msg) {
+          cloned.push(msg);
+          const { req, res } = msg;
+          delete msg.req; delete msg.res;
+          const copy = require("lodash.clonedeep")(msg);
+          if (req) { copy.req = req; msg.req = req; }
+          if (res) { copy.res = res; msg.res = res; }
+          return copy;
+        },
+      },
     });
   } finally {
     Module._load = originalLoad;
@@ -199,6 +211,7 @@ function createClientNode() {
   return {
     node, log, errors, statuses, sent, handlers, unhandled, state, subscriptions, monitoredItems,
     send: (msg) => handlers.input(msg),
+    cloned,
     async connect() { await settle(); assert.ok(node.session, "the node must have a session"); },
     async dispose() {
       // stops the liveness watchdog so the test process can exit
