@@ -2054,6 +2054,20 @@ module.exports = function (RED) {
           nodeToWrite.value.statusCode = msg.statusCode;
         }
         verbose_log("VALUE TO WRITE: " + JSON.stringify(nodeToWrite));
+        // A field of a structure that does not fit its datatype (e.g. 40000 in an Int16) is only found while the
+        // request is encoded. That happens halfway the send and leaves the transaction waiting for the 15 s timeout.
+        // Encode the request first, so the value is reported at once and nothing is sent.
+        try {
+          const request = new opcua.WriteRequest({ nodesToWrite: [nodeToWrite] });
+          request.encode(new opcua.BinaryStream(request.binaryStoreSize()));
+        } catch (err) {
+          let shown; // flatted's stringify is not readable for a plain value, use JSON where it can
+          try { shown = JSON.stringify(msg.payload); } catch (e) { shown = stringify(msg.payload); }
+          const reason = "value " + shown + " cannot be encoded: " + ((err && err.message) ? err.message : err);
+          node.error("Cannot write to " + msg.topic + ": " + reason, msg);
+          set_node_error_status_to("error", reason);
+          return;
+        }
         set_node_status_to("writing");
         try {
           node.session.write(nodeToWrite, function (err, statusCode) {
