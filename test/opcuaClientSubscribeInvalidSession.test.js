@@ -69,6 +69,8 @@ function loadClientNode(opcuaOverrides) {
     coerceNodeId: (value) => ({ isEmpty: () => false, toString: () => String(value) }),
     SecurityPolicy: { None: "None" },
     TimestampsToReturn: { Both: 2, Neither: 3 },
+
+    DataTypeExtractStrategy: { Both: 3 },
     UserTokenType: { Anonymous: 0, Certificate: 2, UserName: 1 }
   }, opcuaOverrides);
 
@@ -89,7 +91,7 @@ function loadClientNode(opcuaOverrides) {
     "node-opcua-crypto": {},
     "node-opcua-file-transfer": {},
     "./opcua-basics": basics,
-    "./utils": { createClientCertificateManager: () => certificateManager }
+    "./utils": { createClientCertificateManager: () => certificateManager, initializeClientCertificateManager: async () => {} }
   };
 
   const errors = [];

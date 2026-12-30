@@ -97,6 +97,8 @@ function createClientNode() {
     MessageSecurityMode: { None: 1 },
     SecurityPolicy: { None: "None" },
     TimestampsToReturn: { Both: 3, Neither: 0 },
+
+    DataTypeExtractStrategy: { Both: 3 },
     UserTokenType: { Anonymous: 0, Certificate: 2, UserName: 1 },
     StatusCodes: { Good: good },
     VariantArrayType: { Array: 1 },
@@ -152,7 +154,7 @@ function createClientNode() {
       getEventSubscriptionParameters: () => ({}),
       build_new_dataValue: (datatype, value) => ({ dataType: DataType[datatype], value: datatype === "Int16" ? parseInt(value) : value }),
     },
-    "./utils": { createClientCertificateManager: () => certificateManager },
+    "./utils": { createClientCertificateManager: () => certificateManager, initializeClientCertificateManager: async () => {} },
   };
 
   const originalLoad = Module._load;
