@@ -68,6 +68,23 @@ module.exports = function (RED) {
     let currentStatus = ''; // the status value set set by node.status(). Didn't find a way to read it back.
     let multipleItems = []; // Store & read multiple nodeIds
     let writeMultipleItems = []; // Store & write multiple nodeIds & values
+    // Datatypes detected from the server for datatype "Auto", per nodeId: { name, rank, dimension, typeId }.
+    // Cleared when a new session is created.
+    const detectedDatatypes = new Map();
+    // Built-in datatypes that can be written and the name that the conversion functions use for them
+    const AUTO_DATATYPES = {
+      [DataType.Boolean]: "Boolean", [DataType.SByte]: "SByte", [DataType.Byte]: "Byte",
+      [DataType.Int16]: "Int16", [DataType.UInt16]: "UInt16", [DataType.Int32]: "Int32", [DataType.UInt32]: "UInt32",
+      [DataType.Int64]: "Int64", [DataType.UInt64]: "UInt64", [DataType.Float]: "Float", [DataType.Double]: "Double",
+      [DataType.String]: "String", [DataType.DateTime]: "DateTime", [DataType.LocalizedText]: "LocalizedText",
+      [DataType.ExtensionObject]: "ExtensionObject"
+    };
+    // Element types that the array conversion supports, and the range of the integer types (the conversion wraps silently)
+    const AUTO_ARRAY_ELEMENTS = ["Boolean", "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Float", "Double", "String", "ExtensionObject"];
+    const AUTO_TYPED_ARRAYS = { SByte: Int8Array, Byte: Uint8Array, Int16: Int16Array, UInt16: Uint16Array, Int32: Int32Array, UInt32: Uint32Array, Float: Float32Array, Double: Float64Array };
+    const AUTO_INTEGER_RANGES = {
+      SByte: [-128, 127], Byte: [0, 255], Int16: [-32768, 32767], UInt16: [0, 65535], Int32: [-2147483648, 2147483647], UInt32: [0, 4294967295]
+    };
     let options;
     connectionOption.securityPolicy = opcuaEndpoint.securityPolicy
     connectionOption.securityMode = opcua.MessageSecurityMode[opcuaEndpoint.securityMode] || opcua.MessageSecurityMode.None;
@@ -698,6 +715,7 @@ module.exports = function (RED) {
           return;
         }
         node.session = session;
+        detectedDatatypes.clear(); // the server may have changed while there was no session
         set_node_status_to("session active");
         connectingInFlight = false;
         // Re-subscribe everything that was subscribed before the (re)connect.
@@ -1794,7 +1812,345 @@ module.exports = function (RED) {
       }
     }
 
+    // Detect the (built-in) datatype of a variable from the server, for datatype "Auto".
+    // Returns { name, rank, dimension, typeId }, or null after reporting why it could not be detected:
+    // name is the built-in datatype, rank the ValueRank, dimension the fixed number of elements of an array
+    // and typeId the datatype node of a structure.
+    async function detect_datatype(session, nodeid, msg) {
+      const key = nodeid.toString();
+      if (detectedDatatypes.has(key)) {
+        return detectedDatatypes.get(key);
+      }
+      let reason;
+      try {
+        const rank = await session.read({ nodeId: key, attributeId: AttributeIds.ValueRank });
+        if (rank.statusCode && rank.statusCode.isGoodish() === false) {
+          throw new Error("the server cannot read the node: " + rank.statusCode.toString());
+        }
+        const valueRank = typeof rank.value.value === "number" ? rank.value.value : -2; // no ValueRank: the payload decides between a value and an array
+        const builtIn = await session.getBuiltInDataType(nodeid);
+        const name = AUTO_DATATYPES[builtIn];
+        const info = { name, rank: valueRank };
+        if (!name) {
+          reason = "datatype " + DataType[builtIn] + " cannot be used with Auto; select the datatype explicitly";
+        } else {
+          if (valueRank >= 0) { // an array; the number of elements per dimension is fixed when ArrayDimensions is set (0 = any)
+            const dimensions = (await session.read({ nodeId: key, attributeId: AttributeIds.ArrayDimensions })).value.value;
+            if (dimensions && dimensions.length > 0) {
+              info.dimensions = Array.from(dimensions);
+              if (dimensions.length === 1 && dimensions[0] > 0) info.dimension = dimensions[0];
+            }
+          }
+          if (name === "ExtensionObject") {
+            info.typeId = (await session.read({ nodeId: key, attributeId: AttributeIds.DataType })).value.value.toString();
+          }
+          if (session !== node.session) { // closed or replaced while the datatype was read: do not cache it for the new session
+            reason = "the session was closed or replaced";
+          } else {
+            detectedDatatypes.set(key, info);
+            return info;
+          }
+        }
+      } catch (err) {
+        reason = (err && err.message) ? err.message : String(err);
+      }
+      node.error("Cannot detect the datatype of " + key + ": " + reason, msg);
+      set_node_error_status_to("error", "cannot detect datatype: " + reason); // output 2 carries the reason as well
+      return null;
+    }
+
+    // Fields of a structure that are not in the payload keep their current value on the server: a structure is always
+    // written as a whole, so the current value is the base and the fields of the payload are laid over it.
+    // A nested structure is merged the same way; an array is taken as given, its elements merged with the element at the same place.
+    function is_plain_object(value) {
+      return value !== null && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+    }
+    function merge_structure(base, patch, path) {
+      const known = Object.keys(base);
+      for (const key of Object.keys(patch)) {
+        if (key === "__proto__" || key === "constructor" || key === "prototype") {
+          throw new Error(path + ": field name " + key + " is not allowed");
+        }
+        if (known.length > 0 && !known.includes(key)) {
+          const similar = known.find((f) => f.toLowerCase() === key.toLowerCase());
+          throw new Error(path + ": unknown field " + key + (similar ? " (did you mean " + similar + "?)" : "") + "; the fields are " + known.join(", "));
+        }
+        const given = patch[key];
+        const current = base[key];
+        if (Array.isArray(given)) {
+          base[key] = given.map((element, i) => {
+            const old = Array.isArray(current) ? current[i] : undefined;
+            return is_plain_object(element) && old !== null && typeof old === "object" ? merge_structure(old, element, path + "." + key + "[" + i + "]") : element;
+          });
+        } else if (is_plain_object(given) && current !== null && typeof current === "object" && !Array.isArray(current)) {
+          base[key] = merge_structure(current, given, path + "." + key);
+        } else {
+          base[key] = given;
+        }
+      }
+      return base;
+    }
+
+    // A 64-bit integer as the [high, low] pair of 32 bits that node-opcua uses; a number, a numeric text or a BigInt is accepted
+    function to_int64_pair(name, item) {
+      const text = String(item).trim();
+      if (!/^-?\d+(\.\d+)?$/.test(text)) throw new Error("value " + text + " is not a number");
+      const exact = /^-?\d+$/.test(text) ? BigInt(text) : BigInt(Math.trunc(Number(text)));
+      const min = name === "Int64" ? -(2n ** 63n) : 0n;
+      const max = name === "Int64" ? 2n ** 63n - 1n : 2n ** 64n - 1n;
+      if (exact < min || exact > max) throw new Error("value " + text + " is out of range for " + name);
+      const bits = BigInt.asUintN(64, exact); // two's complement
+      return [Number(bits >> 32n), Number(bits & 0xFFFFFFFFn)];
+    }
+
+    // Convert one element of an array for the datatype name; i is the place in the payload for the message
+    function convert_auto_element(name, item, i) {
+      if (name === "String") return String(item);
+      if (name === "Boolean") {
+        const text = String(item).trim().toLowerCase();
+        if (item === true || text === "true" || text === "1") return true;
+        if (item === false || text === "false" || text === "0") return false;
+        throw new Error("element " + i + " (" + item + ") is not a Boolean");
+      }
+      if (name === "Int64" || name === "UInt64") {
+        try {
+          return to_int64_pair(name, item);
+        } catch (err) {
+          throw new Error("element " + i + ": " + err.message);
+        }
+      }
+      if (name === "DateTime") { // a Date, a date text or a number of milliseconds since 1970
+        const date = item instanceof Date ? item : (typeof item === "number" ? new Date(item) : new Date(Date.parse(String(item))));
+        if (Number.isNaN(date.getTime())) throw new Error("element " + i + " (" + item + ") is not a date");
+        return date;
+      }
+      if (name === "LocalizedText") { // a text, or an object { text, locale }
+        if (item !== null && typeof item === "object" && typeof item.text === "string") {
+          return new opcua.LocalizedText({ locale: item.locale, text: item.text });
+        }
+        if (typeof item === "string") return new opcua.LocalizedText({ locale: "en", text: item });
+        throw new Error("element " + i + " is not a text or an object with a text");
+      }
+      const number = typeof item === "number" ? item : (typeof item === "string" && item.trim() !== "" ? Number(item) : NaN);
+      if (!Number.isFinite(number)) throw new Error("element " + i + " (" + item + ") is not a number");
+      const range = AUTO_INTEGER_RANGES[name];
+      if (range && (!Number.isInteger(number) || number < range[0] || number > range[1])) {
+        throw new Error("element " + i + " (" + item + ") is not a valid " + name + " (" + range[0] + " to " + range[1] + ")");
+      }
+      return number;
+    }
+
+    // The elements of a multi-dimensional array given as nested arrays: the size of every dimension and the elements row by row
+    function flatten_matrix(items, rank) {
+      const dimensions = [];
+      for (let level = items, d = 0; d < rank; d++) {
+        if (!Array.isArray(level)) throw new Error("the payload must be nested arrays with " + rank + " dimensions");
+        dimensions.push(level.length);
+        level = level[0];
+      }
+      const flat = [];
+      const walk = (part, d) => {
+        if (!Array.isArray(part) || part.length !== dimensions[d]) {
+          throw new Error("the payload must be a rectangular array: every part of dimension " + (d + 1) + " needs " + dimensions[d] + " elements");
+        }
+        for (const element of part) {
+          if (d === rank - 1) {
+            if (Array.isArray(element)) throw new Error("the payload has more than " + rank + " dimensions");
+            flat.push(element);
+          } else {
+            walk(element, d + 1);
+          }
+        }
+      };
+      walk(items, 0);
+      return { dimensions, flat };
+    }
+
+    // Prepare a write with datatype "Auto": detect the datatype on the server, check the payload and convert it.
+    // Returns { topic } (for a structure the topic with its typeId; msg.payload is then the whole structure: the value now on the server
+    // with the given fields laid over it), or { topic, variant } for a value that is built here, or null after reporting why it cannot be written.
+    async function prepare_auto_write(session, nodeid, msg) {
+      const info = await detect_datatype(session, nodeid, msg);
+      if (!info) return null;
+      const fail = (reason) => {
+        node.error("Cannot write to " + msg.topic + ": " + reason, msg);
+        set_node_error_status_to("error", reason);
+        return null;
+      };
+      const parseJson = (text, what) => {
+        try {
+          return JSON.parse(text);
+        } catch (err) {
+          throw new Error(what + " is not valid JSON: " + err.message);
+        }
+      };
+      // every field of a structure must exist; a field with the wrong letter case would be ignored silently
+      const checkStructure = async (value, what) => {
+        if (value === null || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error(what + " must be an object with the fields of the structure");
+        }
+        const defaults = await session.constructExtensionObject(opcua.coerceNodeId(info.typeId), {});
+        const fields = Object.keys(defaults || {});
+        const unknown = Object.keys(value).filter((field) => !fields.includes(field));
+        if (fields.length > 0 && unknown.length > 0) {
+          const named = unknown.map((field) => {
+            const similar = fields.find((f) => f.toLowerCase() === field.toLowerCase());
+            return similar ? field + " (did you mean " + similar + "?)" : field;
+          });
+          throw new Error(what + ": unknown field " + named.join(", ") + "; the fields are " + fields.join(", "));
+        }
+      };
+      try {
+        const payload = msg.payload;
+        const arrayLike = Array.isArray(payload) || ArrayBuffer.isView(payload) || (typeof payload === "string" && payload.trim().startsWith("["));
+        // rank -1 is a single value, 0 and 1 an array, 2 and more a multi-dimensional array; -2 (any) and -3 (single value or array) follow the payload
+        const isArray = info.rank >= 0 || (info.rank < -1 && arrayLike);
+        const rank = info.dimensions && info.dimensions.length > 1 ? info.dimensions.length : (info.rank >= 2 ? info.rank : 0);
+        const countCheck = (count) => {
+          if (info.dimension && count !== info.dimension && msg.range === undefined) {
+            throw new Error("the variable is an array of " + info.dimension + " elements, the payload has " + count);
+          }
+        };
+        const typeTopic = msg.topic.indexOf("typeId=") > 0 ? msg.topic : msg.topic + ";typeId=" + info.typeId;
+
+        if (info.name === "ExtensionObject") { // structure or array of structures
+          if (rank > 0) throw new Error("multi-dimensional arrays of structures are not supported");
+          const value = typeof payload === "string" ? parseJson(payload, "the payload") : payload;
+          if (isArray) {
+            if (!Array.isArray(value)) throw new Error("the payload must be an array of objects");
+            countCheck(value.length);
+            for (let i = 0; i < value.length; i++) await checkStructure(value[i], "element " + i);
+          } else {
+            await checkStructure(value, "the payload");
+          }
+          // the current value, so that the fields that are not given keep it (the same part of the array when a range is written)
+          const request = { nodeId: nodeid.toString(), attributeId: AttributeIds.Value };
+          if (msg.range !== undefined) request.indexRange = msg.range;
+          const read = await session.read(request);
+          if (!read || !read.statusCode || read.statusCode.isGoodish() === false) {
+            const status = read && read.statusCode ? read.statusCode.toString() : "no answer";
+            throw new Error("cannot read the current value to keep the fields that are not given (" + status + "); give every field, or select the datatype yourself");
+          }
+          const current = read.value ? read.value.value : null;
+          // with no value on the server yet there is nothing to keep: the fields that are not given get the defaults of the datatype
+          const baseOf = async (now) => (now !== null && typeof now === "object" && !Array.isArray(now) ? now : session.constructExtensionObject(opcua.coerceNodeId(info.typeId), {}));
+          if (isArray) {
+            const merged = [];
+            for (let i = 0; i < value.length; i++) {
+              merged.push(merge_structure(await baseOf(Array.isArray(current) ? current[i] : null), value[i], "element " + i));
+            }
+            msg.datatype = "ExtensionObject Array";
+            msg.payload = { value: merged };
+          } else {
+            msg.datatype = "ExtensionObject";
+            msg.payload = merge_structure(await baseOf(current), value, "the payload");
+          }
+          return { topic: typeTopic };
+        }
+
+        if (isArray) { // array of a basic type
+          let items = payload;
+          if (ArrayBuffer.isView(items)) {
+            items = Array.from(items);
+          } else if (typeof items === "string") { // text like 1,2,3 (as in the OpcUa-Item node) or [1,2,3] or [[1,2],[3,4]]
+            const text = items.trim();
+            items = text.startsWith("[") ? parseJson(text, "the payload") : text.split(",").map((part) => part.trim());
+          }
+          if (!Array.isArray(items)) throw new Error("the payload must be an array, or text like 1,2,3 or [1,2,3]");
+          let depth = 0; // the number of dimensions that the payload has, for a variable that does not fix it (ValueRank 0, -2 and -3)
+          for (let level = items; Array.isArray(level); level = level[0]) depth++;
+          const matrixRank = rank > 0 ? rank : ((info.rank === 0 || info.rank < -1) && depth >= 2 ? depth : 0);
+          if (matrixRank > 0 || !AUTO_ARRAY_ELEMENTS.includes(info.name)) {
+            // built here: a multi-dimensional array, or an element type that the conversion of the OpcUa-Item node does not know
+            let dimensions = [items.length], flat = items;
+            if (matrixRank > 0) {
+              ({ dimensions, flat } = flatten_matrix(items, matrixRank));
+              if (info.dimensions && msg.range === undefined) {
+                info.dimensions.forEach((declared, d) => {
+                  if (declared > 0 && declared !== dimensions[d]) {
+                    throw new Error("the variable has " + declared + " elements in dimension " + (d + 1) + ", the payload has " + dimensions[d]);
+                  }
+                });
+              }
+            } else {
+              countCheck(items.length);
+            }
+            const converted = flat.map((item, i) => convert_auto_element(info.name, item, i));
+            const Typed = AUTO_TYPED_ARRAYS[info.name];
+            const variant = { dataType: opcua.DataType[info.name], value: Typed ? Typed.from(converted) : converted };
+            if (matrixRank > 0) {
+              variant.arrayType = opcua.VariantArrayType.Matrix;
+              variant.dimensions = dimensions;
+            } else {
+              variant.arrayType = opcua.VariantArrayType.Array;
+            }
+            msg.datatype = info.name + (matrixRank > 0 ? " Matrix" : " Array");
+            return { topic: msg.topic, variant };
+          }
+          countCheck(items.length);
+          msg.payload = items.map((item, i) => convert_auto_element(info.name, item, i));
+          msg.datatype = info.name + " Array";
+          return { topic: msg.topic };
+        }
+
+        msg.datatype = info.name; // a single value
+        if ((info.name === "String" || info.name === "LocalizedText") && ["number", "boolean", "bigint"].includes(typeof payload)) {
+          msg.payload = String(payload); // a number or a Boolean for a text variable is written as its text
+        }
+        if ((info.name === "Int64" || info.name === "UInt64") && /^\s*-?\d+(\.\d+)?\s*$/.test(String(payload))) {
+          // a single number (for example a TIME in milliseconds), as the exact pair of 32 bits: the conversion of a single
+          // value would make a number of it, which loses the last digits above 2^53
+          return { topic: msg.topic, variant: { arrayType: opcua.VariantArrayType.Scalar, dataType: opcua.DataType[info.name], value: to_int64_pair(info.name, payload) } };
+        } else if (payload && payload.length > 0) {
+          msg.payload = opcuaBasics.build_new_value_by_datatype(info.name, payload);
+        }
+        return { topic: msg.topic };
+      } catch (err) {
+        return fail((err && err.message) ? err.message : String(err));
+      }
+    }
+
+    // Writes with datatype Auto to the same variable wait for each other: a structure is read first and written as a whole, so two
+    // writes that run at the same time would both start from the same old value and one of them would undo the other.
+    const autoWrites = new Map(); // nodeId -> the end of the last write that is waiting or running
+    function auto_write_key(msg) {
+      if (!msg || typeof msg.topic !== "string" || msg.topic.indexOf("ns=") !== 0) return null;
+      const d = msg.topic.indexOf("datatype=");
+      const datatype = msg.datatype != null ? msg.datatype : (d > 0 ? msg.topic.substring(d + 9) : null);
+      if (typeof datatype !== "string" || datatype.toLowerCase() !== "auto") return null;
+      return d > 0 ? msg.topic.substring(0, d - 1) : msg.topic;
+    }
+
+    // A structure that was cloned cannot always be shown (DynamicExtensionObject.schema: missing schema); that must not stop a write
+    function json_for_log(value) {
+      try {
+        return JSON.stringify(value);
+      } catch (err) {
+        return "(the value cannot be shown)";
+      }
+    }
+
     async function write_action_input(msg) {
+      const key = auto_write_key(msg);
+      if (key === null) return write_to_server(msg);
+      const previous = autoWrites.get(key) || Promise.resolve();
+      let release;
+      const mine = new Promise(function (resolve) { release = resolve; });
+      const tail = previous.then(function () { return mine; });
+      autoWrites.set(key, tail);
+      await previous;
+      const timer = setTimeout(release, 60000); // a write that never answers must not block the next ones for ever
+      if (timer.unref) timer.unref();
+      try {
+        await write_to_server(msg);
+      } finally {
+        clearTimeout(timer);
+        release();
+        if (autoWrites.get(key) === tail) autoWrites.delete(key);
+      }
+    }
+
+    async function write_to_server(msg) {
       if (msg?.topic && msg.topic.indexOf("ns=") != 0) return; // NOT an item
 
       // Topic value: ns=2;s=1:PST-007-Alarm-Level@Training?SETPOINT
@@ -1820,8 +2176,29 @@ module.exports = function (RED) {
       // verbose_log("string=" + s);
       // verbose_log("NodeId= " + nodeid.toString + " type=" + msg.datatype);
 
-      let opcuaDataValue = msg.datatype && msg.datatype.indexOf("ExtensionObject") >= 0 && node.session
-        ? await build_new_extensionObject_dataValue(msg.datatype, msg.topic, msg.payload, node.session)
+      // Datatype "Auto": use the datatype of the variable on the server, as a generic OPC UA client does.
+      // An array or a structure works too. The payload is checked and converted for the detected datatype.
+      let typeTopic = msg.topic; // for a structure the topic with its typeId
+      let autoVariant = null; // for Auto: a value that is built ready (multi-dimensional arrays and some element types)
+      if (typeof msg.datatype === "string" && msg.datatype.toLowerCase() === "auto" && node.session) {
+        // The session is kept: detecting the datatype and reading the current value take time, and the session can be closed or replaced meanwhile
+        const session = node.session;
+        const prepared = await prepare_auto_write(session, nodeid, msg);
+        if (!prepared) return; // reported on the node
+        if (session !== node.session) {
+          const reason = "the session was closed or replaced while the datatype was detected; send the message again";
+          node.error("Cannot write to " + msg.topic + ": " + reason, msg);
+          set_node_error_status_to("error", reason);
+          return;
+        }
+        typeTopic = prepared.topic;
+        autoVariant = prepared.variant || null;
+      }
+
+      let opcuaDataValue = autoVariant
+        ? autoVariant
+        : msg.datatype && msg.datatype.indexOf("ExtensionObject") >= 0 && node.session
+        ? await build_new_extensionObject_dataValue(msg.datatype, typeTopic, msg.payload, node.session)
         : opcuaBasics.build_new_dataValue(msg.datatype, msg.payload);
 
       async function build_new_extensionObject_dataValue(datatype, topic, payload, session) {
@@ -1893,7 +2270,7 @@ module.exports = function (RED) {
       if (msg.range) {
         verbose_log(chalk.red("Range: " + msg.range));
         range = new opcua.NumericRange(msg.range);
-        verbose_log(chalk.red("Range: " + JSON.stringify(range) + " values: " + JSON.stringify(opcuaDataValue)));
+        verbose_log(chalk.red("Range: " + JSON.stringify(range) + " values: " + json_for_log(opcuaDataValue)));
         // TODO write to node-red server still work to do
       }
 
@@ -1953,7 +2330,7 @@ module.exports = function (RED) {
             }
           }
           if (opcuaDataValue.dataType === opcua.DataType.UInt64) {
-            if (Array.isArray(opcuaDataValue.value)){ //64 bit ints are sometimes passed as arrays of 32 bit ints
+            if (Array.isArray(opcuaDataValue.value) && !autoVariant){ //64 bit ints are sometimes passed as arrays of 32 bit ints
               if(!isNaN(opcuaDataValue.value[0]) && !isNaN(opcuaDataValue.value[1])){
                 opcuaDataValue.value = opcuaDataValue.value[0] * (2**32) + opcuaDataValue.value[1];
               } else if(!isNaN(opcuaDataValue.value[0])){
@@ -2053,7 +2430,7 @@ module.exports = function (RED) {
           //verbose_log("NEW statusCode: " + opcua.StatusCode.makeStatusCode(msg.statusCode));
           nodeToWrite.value.statusCode = msg.statusCode;
         }
-        verbose_log("VALUE TO WRITE: " + JSON.stringify(nodeToWrite));
+        verbose_log("VALUE TO WRITE: " + json_for_log(nodeToWrite));
         // A field of a structure that does not fit its datatype (e.g. 40000 in an Int16) is only found while the
         // request is encoded. That happens halfway the send and leaves the transaction waiting for the 15 s timeout.
         // Encode the request first, so the value is reported at once and nothing is sent.
@@ -2063,14 +2440,18 @@ module.exports = function (RED) {
         } catch (err) {
           let shown; // flatted's stringify is not readable for a plain value, use JSON where it can
           try { shown = JSON.stringify(msg.payload); } catch (e) { shown = stringify(msg.payload); }
-          const reason = "value " + shown + " cannot be encoded: " + ((err && err.message) ? err.message : err);
+          // node-opcua throws an assertion without a message for a field of the wrong type
+          const reason = "value " + shown + " cannot be encoded: " + ((err && err.message) ? err.message : "a field does not fit its datatype");
           node.error("Cannot write to " + msg.topic + ": " + reason, msg);
           set_node_error_status_to("error", reason);
           return;
         }
         set_node_status_to("writing");
+        let answered;
+        const answer = new Promise(function (resolve) { answered = resolve; }); // resolved when the server has answered
         try {
           node.session.write(nodeToWrite, function (err, statusCode) {
+            answered();
             if (err) {
               set_node_error_status_to("error", err);
               node_error(node.name + " Cannot write value (" + stringify(msg.payload) + ") to msg.topic:" + msg.topic + " error:" + err);
@@ -2084,6 +2465,7 @@ module.exports = function (RED) {
               if (statusCode.isGoodish() === false) {
                 verbose_warn("StatusCode: " + statusCode.toString(16) + " " + statusCode.description);
                 set_node_error_status_to("error", statusCode.description);
+                detectedDatatypes.delete(nodeid.toString()); // the datatype may have changed on the server
               }
               msg.payload = statusCode;
               node.send([msg, null, null]);
@@ -2091,9 +2473,11 @@ module.exports = function (RED) {
           });
         }
         catch(error) {
+          answered();
           set_node_status_to("error");
           node_error("Write failed, error: " + error);
         }
+        await answer;
       } else {
         set_node_status_to("invalid session");
         node_error("Session is not active!")
@@ -2113,7 +2497,36 @@ module.exports = function (RED) {
 
         // Store nodeId to read multipleItems array
         if (msg.topic !== "writemultiple" && msg.topic !== "clearitems") {
-          let opcuaDataValue = opcuaBasics.build_new_dataValue(msg.datatype, msg.payload);
+          let opcuaDataValue;
+          if (typeof msg.datatype === "string" && msg.datatype.toLowerCase() === "auto") {
+            // the datatype is detected on the server now, so a session is needed; the value is converted for that datatype
+            const session = node.session;
+            if (!session) {
+              set_node_status_to("invalid session");
+              node_error("Write multiple items session is not active!");
+              return;
+            }
+            const nodeid = opcua.coerceNodeId(dIndex > 0 ? msg.topic.substring(0, dIndex - 1) : msg.topic);
+            const info = await detect_datatype(session, nodeid, msg);
+            if (!info) return;
+            if (info.name === "ExtensionObject") {
+              const reason = "a structure cannot be written with writemultiple; use the write action";
+              node.error("Cannot write to " + msg.topic + ": " + reason, msg);
+              set_node_error_status_to("error", reason);
+              return;
+            }
+            const prepared = await prepare_auto_write(session, nodeid, msg);
+            if (!prepared) return;
+            if (session !== node.session) {
+              const reason = "the session was closed or replaced while the datatype was detected; send the message again";
+              node.error("Cannot write to " + msg.topic + ": " + reason, msg);
+              set_node_error_status_to("error", reason);
+              return;
+            }
+            opcuaDataValue = prepared.variant || opcuaBasics.build_new_dataValue(msg.datatype, msg.payload);
+          } else {
+            opcuaDataValue = opcuaBasics.build_new_dataValue(msg.datatype, msg.payload);
+          }
           let item = {
             nodeId: msg.topic,
             datatype: msg.datatype,
@@ -2177,6 +2590,10 @@ module.exports = function (RED) {
       if (node.session && !node.session.isReconnecting && node.session.isChannelValid()) {
         if (Array.isArray(msg.payload)) {
           nodesToWrite = msg.payload.map(function (msgToWrite) {
+            const datatype = msgToWrite.datatype || msg.datatype;
+            if (typeof datatype === "string" && datatype.toLowerCase() === "auto") {
+              throw new Error("datatype Auto cannot be used when the payload is an array of items; give the datatype of every item");
+            }
             let opcuaDataValue = opcuaBasics.build_new_dataValue(msgToWrite.datatype || msg.datatype, msgToWrite.value);
             const nodeToWrite = {
               nodeId: msgToWrite.nodeId || (node && node.toString()),
