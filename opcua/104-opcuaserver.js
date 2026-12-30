@@ -349,8 +349,8 @@
             };
             
             node.server_options.buildInfo = {
-                buildNumber: "0.2.356",
-                buildDate: "2026-12-29T13:03:00"
+                buildNumber: "0.2.357",
+                buildDate: "2026-12-30T07:58:00"
             };
             
             var hostname = os.hostname();
