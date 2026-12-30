@@ -212,7 +212,7 @@ module.exports = function (RED) {
         // actually closed, repair never starting), which is what this
         // watchdog exists to override. A Read on a dead channel simply fails.
         try {
-          await node.session.read({ nodeIdId: "ns=0;i=2256" }); // Server_ServerStatus_State
+          await node.session.read({ nodeId: "ns=0;i=2256", attributeId: AttributeIds.Value }); // Server_ServerStatus_State
           livenessFails = 0;
         } catch (err) {
           livenessFails++;
@@ -1308,11 +1308,11 @@ module.exports = function (RED) {
     }
 
     async function register_action_input(msg) {
-      verbose_log("register nodes : " + msg.payload.toString());
+      verbose_log("register nodes : " + String(msg.payload));
       // First test, let´s see if this needs some refactoring. Same way perhaps as with readMultiple
       // msg.topic not used, but cannot be empty
       // msg.payload == array of nodeIds to register
-      if (msg.payload.length > 0) {
+      if (msg.payload?.length > 0) {
         const registeredNodes = await node.session.registerNodes(msg.payload);
         verbose_log("RegisteredNodes: " + registeredNodes.toString());
       }
@@ -1322,12 +1322,12 @@ module.exports = function (RED) {
     }
 
     async function unregister_action_input(msg) {
-      verbose_log("unregister nodes : " + msg.payload.toString());
+      verbose_log("unregister nodes : " + String(msg.payload));
       // First test, let´s see if this needs some refactoring. Same way perhaps as with readMultiple
       // msg.topic not used, but cannot be empty
       // msg.payload == array of nodeIds to register
-      if (msg.payload.length > 0) {
-        const unregisteredNodes = await node.session.registerNodes(msg.payload);
+      if (msg.payload?.length > 0) {
+        const unregisteredNodes = await node.session.unregisterNodes(msg.payload);
         verbose_log("UnregisteredNodes: " + unregisteredNodes.toString());
       }
       else {
@@ -2626,7 +2626,6 @@ module.exports = function (RED) {
       node.items = [];
 
       if (node.session) {
-        const client = opcua.OPCUAClient.create(connectionOption);
         set_node_status_to("active browsing");
 
         const nodeId = msg.topic;
@@ -2883,7 +2882,7 @@ module.exports = function (RED) {
       // Without this, a redeploy starts a new connection while the old one is
       // still being torn down, causing the PLC to accumulate stale connections.
       if (node.client) {
-        if(!node.disconnecting) return done();
+        if (node.disconnecting) return done(); // a disconnect is already in progress
         node.disconnecting = true;
         node.client.removeListener("connection_reestablished", reestablish);
         node.client.removeListener("backoff", backoff);
