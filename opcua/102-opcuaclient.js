@@ -708,7 +708,7 @@ module.exports = function (RED) {
         if (autoResubscribe.size > 0) {
           verbose_log("Auto re-subscribing " + autoResubscribe.size + " monitored item(s) after (re)connect");
           for (const [, msg] of autoResubscribe) {
-            subscribe_action_input(msg);
+            guard(subscribe_action_input, msg);
           }
         }
         start_liveness_watchdog();
@@ -755,7 +755,7 @@ module.exports = function (RED) {
         });
         monitoredItems.clear();
         // Process the triggering msg plus all subscribe msgs that arrived while starting up
-        pendingSubscribeMsgs.forEach(function (m) { callback(newSubscription, m); });
+        pendingSubscribeMsgs.forEach(function (m) { guard(callback, newSubscription, m); });
         pendingSubscribeMsgs = [];
       });
 
@@ -786,19 +786,39 @@ module.exports = function (RED) {
     }
     start_liveness_watchdog();
 
+    // Run an (async) action and report errors instead of letting them escape: an unhandled
+    // promise rejection would terminate the whole Node-RED process.
+    function guard(fn, ...args) {
+      // the msg goes to node.error, so that a Catch node receives it
+      const msg = args.find((a) => a && typeof a === "object" && ("topic" in a || "payload" in a || "action" in a));
+      const report = (err) => {
+        const text = (err && err.message) ? err.message : String(err);
+        node.error((fn.name || "action") + " failed: " + text, msg);
+        try { set_node_error_status_to("error", text); } catch (e) { /* ignore */ }
+      };
+      try {
+        const result = fn(...args);
+        if (result && typeof result.catch === "function") {
+          result.catch(report);
+        }
+      } catch (err) {
+        report(err);
+      }
+    }
+
     function processInputMsg(msg) {
       if (msg.action === "reconnect") {
         cmdQueue = [];
         // msg.endpoint can be used to change endpoint
         msg.action = "";
-        reconnect(msg);
+        guard(reconnect, msg);
         return;
       }
       if (msg.action === "connect") {
         cmdQueue = [];
         // msg.endpoint can be used to change endpoint
         msg.action = "";
-        connect_action_input(msg);
+        guard(connect_action_input, msg);
         return;
       }
       if (msg.action && msg.action.length > 0) {
@@ -866,71 +886,71 @@ module.exports = function (RED) {
 
       switch (node.action) {
         case "connect":
-          connect_action_input(msg);
+          guard(connect_action_input, msg);
           break;
         case "disconnect":
-          disconnect_action_input(msg);
+          guard(disconnect_action_input, msg);
           break;
         case "reconnect":
-          reconnect(msg);
+          guard(reconnect, msg);
           break;
         case "register":
-          register_action_input(msg);
+          guard(register_action_input, msg);
           break;
         case "unregister":
-          unregister_action_input(msg);
+          guard(unregister_action_input, msg);
           break;
         case "read":
-          read_action_input(msg);
+          guard(read_action_input, msg);
           break;
         case "history":
-          readhistory_action_input(msg);
+          guard(readhistory_action_input, msg);
           break;
         case "info":
-          info_action_input(msg);
+          guard(info_action_input, msg);
           break;
         case "build":
-          build_extension_object_action_input(msg);
+          guard(build_extension_object_action_input, msg);
           break;
         case "write":
-          write_action_input(msg);
+          guard(write_action_input, msg);
           break;
         case "subscribe":
-          subscribe_action_input(msg);
+          guard(subscribe_action_input, msg);
           break;
         case "monitor":
-          monitor_action_input(msg);
+          guard(monitor_action_input, msg);
           break;
         case "unsubscribe":
-          unsubscribe_action_input(msg);
+          guard(unsubscribe_action_input, msg);
           break;
         case "deletesubscribtion": // miss-spelled, this allows old flows to work
         case "deletesubscription":
-          delete_subscription_action_input(msg);
+          guard(delete_subscription_action_input, msg);
           break;
         case "browse":
-          browse_action_input(msg);
+          guard(browse_action_input, msg);
           break;
         case "events":
-          subscribe_events_input(msg);
+          guard(subscribe_events_input, msg);
           break;
         case "readmultiple":
-          readmultiple_action_input(msg);
+          guard(readmultiple_action_input, msg);
           break;
         case "writemultiple":
-          writemultiple_action_input(msg)
+          guard(writemultiple_action_input, msg);
           break;
         case "acknowledge":
-          acknowledge_input(msg);
+          guard(acknowledge_input, msg);
           break;
         case "readfile":
-          read_file(msg);
+          guard(read_file, msg);
           break;
         case "writefile":
-          write_file(msg);
+          guard(write_file, msg);
           break;
         case "method":
-          method_action_input(msg);
+          guard(method_action_input, msg);
           break;
         default:
           verbose_warn("Unknown action: " + node.action + " with msg " + stringify(msg));
@@ -2198,7 +2218,7 @@ module.exports = function (RED) {
       } else if (subscription.subscriptionId != "terminated") {
         // otherwise check if its terminated start to renew the subscription
         set_node_status_to("active subscribing");
-        subscribe_monitoredItem(subscription, msg);
+        guard(subscribe_monitoredItem, subscription, msg);
       } else {
         monitoredItems.clear();
         set_node_status_to("terminated");
@@ -2765,7 +2785,7 @@ module.exports = function (RED) {
     }
 
     function subscribe_events_input(msg) {
-      subscribe_events_async(msg);
+      return subscribe_events_async(msg);
     }
 
     function reconnect(msg) {
