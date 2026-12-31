@@ -64,6 +64,7 @@ module.exports = function (RED) {
     let opcuaEndpoint = RED.nodes.getNode(n.endpoint); // Use as global for the node
     let userIdentity = { type: opcua.UserTokenType.Anonymous }; // Initialize with Anonymous
     let connectionOption = {};
+    let nodeClosed = false; // set for good when Node-RED closes this node: from then on it must not connect or write
     let cmdQueue = []; // queue msgs which can currently not be handled because session is not established, yet and currentStatus is 'connecting'
     let currentStatus = ''; // the status value set set by node.status(). Didn't find a way to read it back.
     let multipleItems = []; // Store & read multiple nodeIds
@@ -188,11 +189,12 @@ module.exports = function (RED) {
     // Note: session.lastResponseReceivedTime is NOT a usable signal here -
     // node-opcua refreshes it even when the transaction times out.
     let livenessTimer = null;
-    let connectingInFlight = false;
+    let connectingInFlight = null; // the client that is connecting
     let livenessFails = 0;
     let livenessBusy = false;
 
     async function liveness_check() {
+      if (nodeClosed) return;
       if (connectingInFlight) return; // a (re)connect attempt is in flight
       if (currentStatus === "reconnect" || currentStatus === "disconnected") return;
       if (livenessBusy) return;
@@ -211,10 +213,12 @@ module.exports = function (RED) {
         // what can get stuck (socket destroyed but channel/session never
         // actually closed, repair never starting), which is what this
         // watchdog exists to override. A Read on a dead channel simply fails.
+        const probed = node.session;
         try {
-          await node.session.read({ nodeId: "ns=0;i=2256", attributeId: AttributeIds.Value }); // Server_ServerStatus_State
+          await probed.read({ nodeId: "ns=0;i=2256", attributeId: AttributeIds.Value }); // Server_ServerStatus_State
           livenessFails = 0;
         } catch (err) {
+          if (node.session !== probed) return; // a reconnect has replaced this session, or the node closed
           livenessFails++;
           verbose_warn("Liveness check failed (" + livenessFails + "): " + err.message);
           if (livenessFails >= 2) {
@@ -382,8 +386,30 @@ module.exports = function (RED) {
       set_node_status2_to("reconnect", "starting...");
     };
 
+    // Disconnects that are still running. The SDK calls back at once when a client
+    // is already disconnecting, so the close handler has to wait for these.
+    const runningDisconnects = new Set();
+    function disconnect_client(client, callback) {
+      let finished;
+      const running = new Promise(function (resolve) { finished = resolve; });
+      const finish = function () { runningDisconnects.delete(running); finished(); };
+      runningDisconnects.add(running);
+      try {
+        client.disconnect(function () {
+          finish();
+          if (callback) callback();
+        });
+      } catch (err) {
+        finish();
+        throw err;
+      }
+    }
+
     function create_opcua_client(callback) {
+      if (nodeClosed) return;
+      const previous = node.client;
       node.client = null;
+      if (previous) disconnect_client(previous); // no-op when it is already disconnected
       options = {
           securityMode: connectionOption.securityMode,
           securityPolicy: connectionOption.securityPolicy,
@@ -449,7 +475,7 @@ module.exports = function (RED) {
         const result = callback();
         if (result && typeof result.catch === "function") {
           result.catch(function (err) {
-            connectingInFlight = false;
+            connectingInFlight = null;
             node_error("Connection failed: " + (err && err.message ? err.message : err));
             set_node_status_to("invalid endpoint");
           });
@@ -462,7 +488,9 @@ module.exports = function (RED) {
 
     function reset_opcua_client(callback) {
       if (node.client) {
-        node.client.disconnect(function () {
+        const client = node.client;
+        disconnect_client(client, function () {
+          if (node.client && node.client !== client) return; // a newer client has taken over
           verbose_log("Client disconnected!");
           create_opcua_client(callback);
         });
@@ -475,11 +503,13 @@ module.exports = function (RED) {
         node.client.removeListener("connection_reestablished", reestablish);
         node.client.removeListener("backoff", backoff);
         node.client.removeListener("start_reconnection", reconnection);
+        const client = node.client;
         try {
           // Always call disconnect() regardless of isReconnecting state.
           // Skipping disconnect when isReconnecting=true leaves the TCP socket
           // open on the PLC, causing connections to accumulate over time.
           node.client.disconnect(function () {
+            if (node.client && node.client !== client) return; // a newer client has taken over
             node.client = null;
             verbose_log("Client disconnected!");
             if (error === 0) {
@@ -618,6 +648,15 @@ module.exports = function (RED) {
       }
       */
       verbose_log(chalk.yellow("Exact endpointUrl: ") + chalk.cyan(opcuaEndpoint?.endpoint) + chalk.yellow(" hostname: ") + chalk.cyan(os.hostname()));
+      const client = node.client;
+      // True when the node was closed or got a newer client while this one was
+      // connecting. This client must not stay connected then.
+      function superseded() {
+        if (!nodeClosed && node.client === client) return false;
+        if (connectingInFlight === client) connectingInFlight = null;
+        if (client) disconnect_client(client);
+        return true;
+      }
       try {
           node.client.clientCertificateManager = connectionOption.clientCertificateManager;
           await initializeClientCertificateManager();
@@ -635,14 +674,16 @@ module.exports = function (RED) {
       node.debug(chalk.yellow("Issuers Cert folder: ") + chalk.cyan(node.client?.clientCertificateManager?.issuersCertFolder));
       node.debug(chalk.yellow("Issuers Crl folder:  ") + chalk.cyan(node.client?.clientCertificateManager?.issuersCrlFolder));
 
+      if (superseded()) return;
       try {
         verbose_log(chalk.green("2) Connecting using endpoint: ") + chalk.cyan(opcuaEndpoint?.endpoint) +
           chalk.green(" securityMode: ") + chalk.cyan(connectionOption.securityMode) +
           chalk.green(" securityPolicy: ") + chalk.cyan(connectionOption.securityPolicy));
-        connectingInFlight = true;
+        connectingInFlight = client;
         await node.client.connect(opcuaEndpoint?.endpoint);
       } catch (err) {
-          connectingInFlight = false;
+          if (superseded()) return;
+          connectingInFlight = null;
           verbose_warn("Case A: Endpoint does not contain, 1==None 2==Sign 3==Sign&Encrypt, using securityMode: " + stringify(connectionOption.securityMode));
           verbose_warn("        using securityPolicy: " + stringify(connectionOption.securityPolicy));
           verbose_warn("Case B: UserName & password does not match to server (needed by Sign or SignAndEncrypt), check username: " + userIdentity.userName + " and password: " + userIdentity.password);
@@ -663,6 +704,7 @@ module.exports = function (RED) {
           node.error("Invalid endpoint", msg);
           return;
       }
+      if (superseded()) return;
       verbose_log(chalk.green("Connected to endpoint: ") + chalk.cyan(opcuaEndpoint?.endpoint));
 
       // STEP 2
@@ -685,21 +727,22 @@ module.exports = function (RED) {
         // sessionName = "Node-red OPC UA Client node " + node.name;
         if (!node.client) {
           node_error("Client not yet created, cannot create session");
-          connectingInFlight = false;
+          connectingInFlight = null;
           close_opcua_client("connection error: no client", 0);
           return;
         }
         session = await node.client.createSession(userIdentity);
+        if (superseded()) return;
         if (!session) {
           node_error("Create session failed!");
           verbose_warn(`Create session failed!`)
-          connectingInFlight = false;
+          connectingInFlight = null;
           close_opcua_client("connection error: no session", 0);
           return;
         }
         node.session = session;
         set_node_status_to("session active");
-        connectingInFlight = false;
+        connectingInFlight = null;
         // Re-subscribe everything that was subscribed before the (re)connect.
         // subscribe_action_input routes through the normal subscribe path and
         // is a no-op for topics that are already subscribed (e.g. when the
@@ -717,10 +760,11 @@ module.exports = function (RED) {
         }
         cmdQueue = [];
       } catch (err) {
+        if (superseded()) return;
         node_error(node.name + " OPC UA connection error: " + err.message);
         verbose_log(err);
         node.session = null;
-        connectingInFlight = false;
+        connectingInFlight = null;
         close_opcua_client("connection error", err);
       }
     }
@@ -751,7 +795,7 @@ module.exports = function (RED) {
         // Terminate items tracked during the start-up race (created before "started" fired),
         // otherwise they are forgotten by clear() but keep delivering.
         monitoredItems.forEach(function (mi) {
-          try { if (mi && typeof mi.terminate === "function") mi.terminate(); } catch (e) { /* ignore */ }
+          try { if (mi && typeof mi.terminate === "function") Promise.resolve(mi.terminate()).catch(function () { /* ignore */ }); } catch (e) { /* ignore */ }
         });
         monitoredItems.clear();
         // Process the triggering msg plus all subscribe msgs that arrived while starting up
@@ -766,6 +810,7 @@ module.exports = function (RED) {
 
       newSubscription.on("terminated", function () {
         verbose_log("Subscription terminated ID: " + newSubscription.subscriptionId);
+        if (subscription !== newSubscription) return; // a reconnect has dropped or replaced it
         set_node_status_to("terminated");
         subscription = null;
         monitoredItems.clear();
@@ -773,6 +818,7 @@ module.exports = function (RED) {
 
       newSubscription.on("error", function (err) {
         verbose_log("Subscription error on ID: " + newSubscription.subscriptionId + ". " + err);
+        if (subscription !== newSubscription) return; // a reconnect has dropped or replaced it
         set_node_error_status_to("subscription error")
         subscription = null;
         monitoredItems.clear();
@@ -807,6 +853,7 @@ module.exports = function (RED) {
     }
 
     function processInputMsg(msg) {
+      if (nodeClosed) return;
       if (msg.action === "reconnect") {
         cmdQueue = [];
         // msg.endpoint can be used to change endpoint
@@ -1298,7 +1345,9 @@ module.exports = function (RED) {
         node.client.removeListener("backoff", backoff);
         verbose_log("Start reconnection event count:" + node.client.listenerCount("start_reconnection"));
         node.client.removeListener("start_reconnection", reconnection);
+        const client = node.client;
         node.client.disconnect(function () {
+          if (node.client && node.client !== client) return; // a newer client has taken over
           verbose_log("Client disconnected!");
           node.client = null;
           stop_liveness_watchdog();
@@ -2809,6 +2858,7 @@ module.exports = function (RED) {
     }
 
     function reconnect(msg) {
+      if (nodeClosed) return;
       if (msg && msg.OpcUaEndpoint) {
         // Remove listeners if existing
         if (node.client) {
@@ -2852,9 +2902,10 @@ module.exports = function (RED) {
       const doReconnect = () => {
         if (node.client) {
           verbose_log("Disconnecting old client before reconnect...");
-          node.client.disconnect(function () {
+          const client = node.client;
+          disconnect_client(client, function () {
+            if (node.client && node.client !== client) return; // another reconnect has created the new client
             verbose_log("Old client disconnected, creating new client...");
-            node.client = null;
             create_opcua_client(connect_opcua_client);
           });
         } else {
@@ -2863,12 +2914,14 @@ module.exports = function (RED) {
       };
 
       if (node.session) {
+        const closing = node.session;
         node.session.close(function (err) {
           if (err) {
             node_error("Session close error: " + err);
           } else {
             verbose_log("Session closed!");
           }
+          if (node.session !== closing) return; // another reconnect has taken over
           node.session = null;
           doReconnect();
         });
@@ -2880,6 +2933,8 @@ module.exports = function (RED) {
     }
 
     node.on("close", async (done) => {
+      nodeClosed = true;
+      cmdQueue = [];
       stop_liveness_watchdog();
       if (subscription?.isActive) {
         subscription.terminate();
@@ -2887,8 +2942,10 @@ module.exports = function (RED) {
       }
 
       if (node.session) {
+        const closing = node.session;
+        node.session = null; // a write that is still being prepared must not find a session
         try {
-          await node.session.close();
+          await closing.close();
           verbose_log("Session closed");
           set_node_status_to("session closed");
         } catch (err) {
@@ -2912,10 +2969,10 @@ module.exports = function (RED) {
           verbose_log("Client disconnected on node close");
           node.disconnecting = false;
           node.client = null;
-          done();
+          Promise.all(runningDisconnects).then(function () { done(); });
         });
       } else {
-        done();
+        Promise.all(runningDisconnects).then(function () { done(); });
       }
     });
 
@@ -2953,7 +3010,9 @@ module.exports = function (RED) {
         node.client.removeListener("backoff", backoff);
         verbose_log("Start reconnection event count:" + node.client.listenerCount("start_reconnection"));
         node.client.removeListener("start_reconnection", reconnection);
+        const client = node.client;
         node.client.disconnect(function () {
+          if (node.client && node.client !== client) return; // a newer client has taken over
           verbose_log("Client disconnected!");
           node.client = null;
           set_node_status_to("disconnected");
