@@ -81,6 +81,8 @@ clearitems to empty multiple items (readmultiple / writemultiple)
 
 NOTE: With datatype=xxxArray msg.payload.range = "2:4" can used as indexRange to read/write partial array
 
+NOTE: With datatype=Auto (the default type of a new OpcUa-Item node) the write action reads the datatype of the variable from the server and converts msg.payload: single values, arrays, multi-dimensional arrays (nested arrays) and structures, also without typeId in the topic. A structure is written as a whole; the fields that are not in msg.payload keep their current value. Writes with Auto to the same variable are done one after the other. writemultiple supports Auto for single values only. See the help of the OpcUa-Item node.
+
 Output message
 ----
 

@@ -51,7 +51,16 @@ module.exports = function (RED) {
             msg.topic = node.item;
             msg.datatype = node.datatype;
             msg.browseName = node.name;
-            
+
+            // Datatype "Auto": the client node detects the datatype on the server and converts the payload
+            if (node.datatype === "Auto") {
+                if (node.value && (msg.payload === undefined || msg.payload === null || msg.payload.length === 0)) {
+                    msg.payload = node.value;
+                }
+                node.send(msg);
+                return;
+            }
+
             // Node contains static value, inject with empty string as payload
             if (node.value && msg.payload.length === 0) {
                 verbose_log('First set value by node value:' + node.value);

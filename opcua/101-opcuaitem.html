@@ -22,7 +22,7 @@ limitations under the License.
         color:"#3FADB5",
         defaults: {
             item: {value: "", required: true},
-            datatype: {value: "", required: true},
+            datatype: {value: "Auto", required: true},
             value: {value: null},
             name: {value: ""}
         },
@@ -49,6 +49,7 @@ limitations under the License.
     <div class="form-row">
         <label for="node-input-datatype"><i class="icon-tasks"></i> Type</label>
         <select type="text" id="node-input-datatype">
+            <option value="Auto">Auto (detect on the server)</option>
             <option value="Int8">Int8</option>
             <option value="Int16">Int16</option>
             <option value="Int32">Int32</option>
@@ -97,6 +98,16 @@ limitations under the License.
     <p>Defines OPC UA item, type and value.</p>
     <p>Item contains valid OPC UA address like ns=2;i=4 OR ns=3;s=MyVariable</p>
     <p>There are not all Types possible for now, but you can select some.</p>
+    <p>Type <strong>Auto</strong> (the default for a new node; an existing node keeps its type) lets the OpcUa-Client node read the datatype of the variable from the server when it writes, as other OPC UA clients do. The value is checked and converted to the detected type.</p>
+    <ul>
+        <li>Single values of the basic types (including 64-bit integers and, for example, a TIME in milliseconds).</li>
+        <li>Arrays of the basic types: give an array, or text like <code>1,2,3</code> or <code>[1,2,3]</code>. The number of elements and the values are checked. Int64 and UInt64 take numbers or numeric text, DateTime a date, a date text or milliseconds since 1970, LocalizedText a text or <code>{"text": "...", "locale": "nl"}</code>.</li>
+        <li>Multi-dimensional arrays: give nested arrays like <code>[[1,2,3],[4,5,6]]</code> (or the same as JSON text). The size of every dimension is checked against the variable.</li>
+        <li>Structures (and arrays of structures): give an object, or JSON text like <code>{"setpoint": 180, "fan": true}</code>. A structure is always written as a whole, so the node first reads the current value and lays the fields that you give over it: a field that is left out keeps its current value, also in a nested structure. A field that does not exist is reported with the names of the fields. When the variable cannot be read, nothing is written.</li>
+    </ul>
+    <p>With the <strong>writemultiple</strong> action Auto works for single values; write a structure or an array with the <strong>write</strong> action.</p>
+    <p>Writes with Auto to the same variable are done one after the other, so that two messages that change different fields of a structure do not undo each other.</p>
+    <p>The value that is read is the value at that moment; a change by someone else between the read and the write is overwritten for the fields of the structure.</p>
     <p>Value is needed only if item will be written to OPC UA server.</p>
     <p>If value isn't filled, OpcUa-Item sends input <strong>msg.payload</strong>.</p>
     <p>Array values are delimited by , and must be given in following syntax:</p>

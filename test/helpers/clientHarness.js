@@ -16,7 +16,11 @@ const ENDPOINT = "opc.tcp://localhost:4840";
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const settle = async (n = 5) => { for (let i = 0; i < n; i++) await tick(); };
 
-const DataType = { Null: 0, Boolean: 1, Int16: 4, Int32: 6, String: 12, NodeId: 17 };
+const DataType = {
+  Null: 0, Boolean: 1, SByte: 2, Byte: 3, Int16: 4, UInt16: 5, Int32: 6, UInt32: 7, Int64: 8, UInt64: 9, Float: 10, Double: 11,
+  String: 12, DateTime: 13, NodeId: 17, LocalizedText: 21, ExtensionObject: 22,
+};
+for (const [name, value] of Object.entries({ ...DataType })) DataType[value] = name; // like a TypeScript enum: both directions
 
 // JSON.stringify that survives circular references, like the flatted package used by the node
 function safeStringify(value) {
@@ -31,7 +35,7 @@ function safeStringify(value) {
 }
 
 function createClientNode() {
-  const log = { read: [], write: [], register: [], unregister: [], browse: [], monitorItems: [], clientsCreated: 0, disconnects: 0 };
+  const log = { read: [], write: [], register: [], unregister: [], browse: [], monitorItems: [], detect: [], convert: [], construct: [], clientsCreated: 0, disconnects: 0 };
   const errors = [];
   const errorMsgs = []; // the msg that was passed to node.error
   const statuses = [];
@@ -39,7 +43,11 @@ function createClientNode() {
   const handlers = {};
   const subscriptions = [];
   const monitoredItems = [];
-  const state = { readFails: false, disconnectDelay: false };
+  // nodes: the variables of the mocked server, by nodeId: { dataType, valueRank, arrayDimensions, typeId };
+  // structs: the default values of a structure, by the nodeId of its datatype; writeStatus: status code of a write
+  // values: the current value of a variable by nodeId (the Value attribute), valueStatus: a status name that reading it answers
+  // writeLatency: milliseconds before a write is answered; writeUpdatesValues: a write changes the value that is read; unprintable: structures that are built cannot be shown with JSON.stringify
+  const state = { readFails: false, disconnectDelay: false, nodes: {}, structs: {}, writeStatus: null, values: {}, valueStatus: null, writeLatency: 0, writeUpdatesValues: false, unprintable: false };
 
   const certificateManager = {
     async initialize() {},
@@ -47,6 +55,7 @@ function createClientNode() {
   };
 
   const good = { isGoodish: () => true, description: "Good", name: "Good", toString: () => "Good" };
+  const bad = (name) => ({ isGoodish: () => false, description: name, name, toString: () => name });
 
   function makeSession() {
     const session = {
@@ -58,9 +67,43 @@ function createClientNode() {
         const id = arg && arg.nodeId;
         if (state.readFails) throw new Error("BadConnectionClosed"); // a dead channel fails every read
         if (typeof id === "string" && !/^(ns=\d+;)?[isgb]=/.test(id)) throw new Error("String cannot be coerced to a nodeId : " + id);
+        if (arg && arg.attributeId === 14) { // DataType: the datatype node of a structure
+          const info = state.nodes[id];
+          return { statusCode: good, value: { value: { toString: () => (info && info.typeId) } } };
+        }
+        if (arg && arg.attributeId === 16) { // ArrayDimensions
+          const info = state.nodes[id];
+          return { statusCode: good, value: { value: (info && info.arrayDimensions) || null } };
+        }
+        if (arg && arg.attributeId === 15) { // ValueRank
+          const info = state.nodes[id];
+          if (!info) return { statusCode: bad("BadNodeIdUnknown"), value: { value: null } };
+          return { statusCode: good, value: { value: info.valueRank === undefined ? -1 : info.valueRank } };
+        }
+        if (arg && arg.attributeId === 13 && state.valueStatus) return { statusCode: bad(state.valueStatus), value: { value: null } };
+        if (arg && arg.attributeId === 13 && state.values[id] !== undefined) return { statusCode: good, value: { value: structuredClone(state.values[id]) } };
         return { statusCode: good, value: { dataType: DataType.Null, value: null } };
       },
-      write(nodeToWrite, callback) { log.write.push(nodeToWrite); callback(null, good); },
+      async constructExtensionObject(typeId, initial) { // the default object of a structure with the given values
+        log.construct.push(typeId.toString());
+        return { ...structuredClone(state.structs[typeId.toString()] || {}), ...initial };
+      },
+      async getBuiltInDataType(nodeid) {
+        const key = nodeid.toString();
+        log.detect.push(key);
+        const info = state.nodes[key];
+        if (!info) throw new Error("BadNodeIdUnknown");
+        return info.dataType;
+      },
+      write(nodeToWrite, callback) {
+        log.write.push(nodeToWrite);
+        const answer = () => {
+          // the value that is written is the value that is read from then on (a structure; one write at a time is enough here)
+          if (state.writeUpdatesValues && !Array.isArray(nodeToWrite)) state.values[nodeToWrite.nodeId] = structuredClone(nodeToWrite.value.value.value);
+          callback(null, state.writeStatus || good);
+        };
+        if (state.writeLatency) setTimeout(answer, state.writeLatency); else answer();
+      },
       async registerNodes(nodes) { log.register.push(nodes); return nodes; },
       async unregisterNodes(nodes) { log.unregister.push(nodes); return nodes; },
       async browse(nodeId) { log.browse.push(nodeId); return { references: [] }; },
@@ -83,12 +126,15 @@ function createClientNode() {
   class Variant {
     constructor(options) {
       // like node-opcua: a value that does not fit the datatype fails an assertion without a message
-      if (options.dataType === DataType.Int16 && !(Number.isInteger(options.value) && options.value >= -32768 && options.value <= 32767)) throw new Error();
-      if (options.dataType === DataType.String && typeof options.value !== "string") throw new Error();
+      if (!options.arrayType) { // a single value (the checks of an array are not simulated)
+        if (options.dataType === DataType.Int16 && !(Number.isInteger(options.value) && options.value >= -32768 && options.value <= 32767)) throw new Error();
+        if (options.dataType === DataType.String && typeof options.value !== "string") throw new Error();
+      }
       Object.assign(this, options);
     }
   }
   class DataValue { constructor(options) { Object.assign(this, options); } }
+  class LocalizedText { constructor(options) { Object.assign(this, options); } }
   // like node-opcua: a field of an ExtensionObject that does not fit its datatype fails while the request is encoded
   class BinaryStream { constructor(size) { this.size = size; } }
   class WriteRequest {
@@ -97,17 +143,20 @@ function createClientNode() {
     encode() {
       for (const n of this.nodesToWrite) {
         const v = n.value && n.value.value && n.value.value.value;
+        if (v && typeof v.iVal === "string") throw new Error(); // like node-opcua: a field of the wrong type fails an assertion without a message
         if (v && v.byteField !== undefined && !(Number.isInteger(v.byteField) && v.byteField >= 0 && v.byteField <= 255)) {
           throw new RangeError('The value of "value" is out of range. It must be >= 0 and <= 255. Received ' + v.byteField);
         }
       }
     }
   }
+  class NumericRange { constructor(text) { this.text = text; } }
 
   const opcua = {
-    AttributeIds: { Value: 13 },
+    AttributeIds: { Value: 13, DataType: 14, ValueRank: 15, ArrayDimensions: 16 },
     DataType,
     DataValue,
+    NumericRange,
     Variant,
     WriteRequest,
     BinaryStream,
@@ -118,7 +167,8 @@ function createClientNode() {
     DataTypeExtractStrategy: { Both: 3 },
     UserTokenType: { Anonymous: 0, Certificate: 2, UserName: 1 },
     StatusCodes: { Good: good },
-    VariantArrayType: { Array: 1 },
+    LocalizedText,
+    VariantArrayType: { Array: 1, Matrix: 2 },
     OPCUAClient: { create() { log.clientsCreated++; return new MockClient(); } },
     coerceNodeId(s) {
       if (typeof s !== "string" || !/^(ns=\d+;)?[isgb]=/.test(s)) throw new Error("String cannot be coerced to a nodeId : " + s);
@@ -162,7 +212,13 @@ function createClientNode() {
     "async": { queue: function () { return { push() {} }; } },
     "chalk": chalk,
     "flatted": { stringify: safeStringify },
-    "lodash.clonedeep": (value) => value,
+    "lodash.clonedeep": (value) => { // deep copy that survives circular references
+      const copy = structuredClone(value);
+      if (state.unprintable && copy && typeof copy === "object") { // a cloned DynamicExtensionObject of node-opcua cannot be shown: JSON.stringify throws "missing schema"
+        Object.defineProperty(copy, "toJSON", { enumerable: false, value() { throw new Error("DynamicExtensionObject.schema: missing schema"); } });
+      }
+      return copy;
+    },
     "node-opcua": opcua,
     "node-opcua-client-crawler": { NodeCrawler: class {} },
     "node-opcua-crypto": {},
@@ -172,7 +228,15 @@ function createClientNode() {
       get_node_status: (status) => ({ fill: "green", shape: "dot", status }),
       getSubscriptionParameters: () => ({}),
       getEventSubscriptionParameters: () => ({}),
-      build_new_dataValue: (datatype, value) => ({ dataType: DataType[datatype], value: datatype === "Int16" ? parseInt(value) : value }),
+      build_new_dataValue: (datatype, value) => datatype.endsWith(" Array") // like the real conversion: an array of the base type
+        ? { dataType: DataType[datatype.replace(" Array", "")], value: Array.isArray(value) ? value : value.value, arrayType: 1 }
+        : ({
+        dataType: DataType[datatype],
+        // like the real conversion: 64-bit values arrive as { value } (see build_new_value_by_datatype)
+        value: datatype === "Int16" ? parseInt(value) : datatype === "Boolean" ? Boolean(value && value !== "false")
+          : (datatype === "Int64" || datatype === "UInt64") ? value.value : value,
+      }),
+      build_new_value_by_datatype: (datatype, value) => { log.convert.push([datatype, value]); return value; },
     },
     "./utils": { createClientCertificateManager: () => certificateManager, initializeClientCertificateManager: async () => {} },
   };
