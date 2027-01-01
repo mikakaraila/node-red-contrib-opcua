@@ -923,7 +923,7 @@ module.exports = function (RED) {
         return;
       }
 
-      if (!node.session.sessionId == "terminated") {
+      if (!node.session || node.session.isReconnecting || !node.session.isChannelValid()) {
         verbose_warn("terminated OPC UA Session");
         reset_opcua_client(connect_opcua_client);
 

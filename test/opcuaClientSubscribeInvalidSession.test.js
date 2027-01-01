@@ -30,7 +30,7 @@ function loadClientNode(opcuaOverrides) {
     }
 
     async createSession() {
-      return { sessionId: "active" };
+      return { sessionId: "active", isReconnecting: false, isChannelValid: () => true };
     }
 
     async closeSession() {}
